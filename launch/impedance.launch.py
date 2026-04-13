@@ -1,6 +1,5 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler
-from launch.event_handlers import OnProcessExit
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -10,20 +9,6 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     controller_name = LaunchConfiguration("controller_name")
     namespace = LaunchConfiguration("namespace")
-    joint_state_spawner = Node(
-        package="controller_manager",
-        executable="spawner",
-        namespace=namespace,
-        arguments=["joint_state_broadcaster", "--controller-manager-timeout", "30"],
-        output="screen",
-    )
-    franka_state_spawner = Node(
-        package="controller_manager",
-        executable="spawner",
-        namespace=namespace,
-        arguments=["franka_robot_state_broadcaster", "--controller-manager-timeout", "30"],
-        output="screen",
-    )
     controller_spawner = Node(
         package="controller_manager",
         executable="spawner",
@@ -71,18 +56,6 @@ def generate_launch_description():
                     "controllers_yaml": LaunchConfiguration("controllers_yaml"),
                 }.items(),
             ),
-            joint_state_spawner,
-            RegisterEventHandler(
-                OnProcessExit(
-                    target_action=joint_state_spawner,
-                    on_exit=[franka_state_spawner],
-                )
-            ),
-            RegisterEventHandler(
-                OnProcessExit(
-                    target_action=franka_state_spawner,
-                    on_exit=[controller_spawner],
-                )
-            ),
+            controller_spawner,
         ]
     )
