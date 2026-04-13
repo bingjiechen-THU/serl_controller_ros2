@@ -1,12 +1,18 @@
-<library path="lib/libserl_franka_controllers">
-  <class name="serl_franka_controllers/JointPositionController" type="serl_franka_controllers::JointPositionController" base_class_type="controller_interface::ControllerBase">
+<library path="serl_franka_controllers_ros2">
+  <class
+    name="serl_franka_controllers_ros2/JointPositionController"
+    type="serl_franka_controllers::JointPositionController"
+    base_class_type="controller_interface::ControllerInterface">
     <description>
-      A controller that executes a short motion based on joint positions to demonstrate correct usage
+      ROS 2 joint position controller used for Franka reset motions in SERL/PLD workflows.
     </description>
   </class>
-  <class name="serl_franka_controllers/CartesianImpedanceController" type="serl_franka_controllers::CartesianImpedanceController" base_class_type="controller_interface::ControllerBase">
+  <class
+    name="serl_franka_controllers_ros2/CartesianImpedanceController"
+    type="serl_franka_controllers::CartesianImpedanceController"
+    base_class_type="controller_interface::ControllerInterface">
     <description>
-      A controller that renders a spring damper system in cartesian space. Compliance parameters and the equilibrium pose can be modified online with dynamic reconfigure and an interactive marker respectively.
+      ROS 2 Cartesian impedance controller with runtime parameter updates and Jacobian publishing.
     </description>
   </class>
 </library>

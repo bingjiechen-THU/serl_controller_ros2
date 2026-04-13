@@ -1,82 +1,103 @@
-/*
-Refered to Source file:
-  https://github.com/frankaemika/franka_ros/blob/develop/franka_example_controllers/src/joint_position_example_controller.cpp
-*/
+#include <algorithm>
+#include <array>
+#include <string>
 
-#include <serl_franka_controllers/joint_position_controller.h>
-
-#include <cmath>
-
-#include <controller_interface/controller_base.h>
-#include <hardware_interface/hardware_interface.h>
-#include <hardware_interface/joint_command_interface.h>
-#include <pluginlib/class_list_macros.h>
-#include <ros/ros.h>
+#include "pluginlib/class_list_macros.hpp"
+#include "serl_franka_controllers/joint_position_controller.h"
 
 namespace serl_franka_controllers {
 
-bool JointPositionController::init(hardware_interface::RobotHW* robot_hardware,
-                                          ros::NodeHandle& node_handle) {
-  position_joint_interface_ = robot_hardware->get<hardware_interface::PositionJointInterface>();
-  if (position_joint_interface_ == nullptr) {
-    ROS_ERROR(
-        "JointPositionController: Error getting position joint interface from hardware!");
-    return false;
+controller_interface::InterfaceConfiguration
+JointPositionController::command_interface_configuration() const {
+  controller_interface::InterfaceConfiguration config;
+  config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  for (int i = 1; i <= k_num_joints_; ++i) {
+    config.names.push_back(arm_prefix_ + robot_type_ + "_joint" + std::to_string(i) + "/position");
   }
-  std::vector<std::string> joint_names;
-  if (!node_handle.getParam("joint_names", joint_names)) {
-    ROS_ERROR("JointPositionController: Could not parse joint names");
+  return config;
+}
+
+controller_interface::InterfaceConfiguration
+JointPositionController::state_interface_configuration() const {
+  controller_interface::InterfaceConfiguration config;
+  config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  for (int i = 1; i <= k_num_joints_; ++i) {
+    config.names.push_back(arm_prefix_ + robot_type_ + "_joint" + std::to_string(i) + "/position");
   }
-  if (joint_names.size() != 7) {
-    ROS_ERROR_STREAM("JointPositionController: Wrong number of joint names, got "
-                     << joint_names.size() << " instead of 7 names!");
-    return false;
+  return config;
+}
+
+controller_interface::return_type JointPositionController::update(
+    const rclcpp::Time& /*time*/,
+    const rclcpp::Duration& period) {
+  elapsed_time_ += period.seconds();
+  const double alpha = std::clamp(elapsed_time_ / motion_duration_, 0.0, 1.0);
+  for (int i = 0; i < k_num_joints_; ++i) {
+    const double command = (1.0 - alpha) * initial_pose_[i] + alpha * target_pose_[i];
+    command_interfaces_[i].set_value(command);
   }
-  position_joint_handles_.resize(7);
-  for (size_t i = 0; i < 7; ++i) {
-    try {
-      position_joint_handles_[i] = position_joint_interface_->getHandle(joint_names[i]);
-    } catch (const hardware_interface::HardwareInterfaceException& e) {
-      ROS_ERROR_STREAM(
-          "JointPositionController: Exception getting joint handles: " << e.what());
+  return controller_interface::return_type::OK;
+}
+
+CallbackReturn JointPositionController::on_init() {
+  auto_declare<std::string>("robot_type", "fr3");
+  auto_declare<std::string>("arm_prefix", "");
+  auto_declare<std::vector<double>>("target_joint_positions", {0.0, 0.0, 0.0, -1.9, 0.0, 2.0, 0.0});
+  auto_declare<double>("motion_duration", motion_duration_);
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn JointPositionController::on_configure(
+    const rclcpp_lifecycle::State& /*previous_state*/) {
+  robot_type_ = get_node()->get_parameter("robot_type").as_string();
+  arm_prefix_ = get_node()->get_parameter("arm_prefix").as_string();
+  arm_prefix_ = arm_prefix_.empty() ? "" : arm_prefix_ + "_";
+  motion_duration_ = get_node()->get_parameter("motion_duration").as_double();
+  const auto target_joint_positions =
+      get_node()->get_parameter("target_joint_positions").as_double_array();
+  if (target_joint_positions.size() != k_num_joints_) {
+    RCLCPP_ERROR(get_node()->get_logger(),
+                 "target_joint_positions must have %d values, got %zu", k_num_joints_,
+                 target_joint_positions.size());
+    return CallbackReturn::FAILURE;
+  }
+  for (int i = 0; i < k_num_joints_; ++i) {
+    target_pose_[i] = target_joint_positions[i];
+  }
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn JointPositionController::on_activate(
+    const rclcpp_lifecycle::State& /*previous_state*/) {
+  if (!resolve_joint_state_indices()) {
+    return CallbackReturn::ERROR;
+  }
+  for (int i = 0; i < k_num_joints_; ++i) {
+    initial_pose_[i] = state_interfaces_[position_state_indices_[i]].get_value();
+  }
+  elapsed_time_ = 0.0;
+  return CallbackReturn::SUCCESS;
+}
+
+bool JointPositionController::resolve_joint_state_indices() {
+  for (int i = 0; i < k_num_joints_; ++i) {
+    const std::string interface_name =
+        arm_prefix_ + robot_type_ + "_joint" + std::to_string(i + 1) + "/position";
+    const auto it =
+        std::find_if(state_interfaces_.cbegin(), state_interfaces_.cend(), [&](const auto& state) {
+          return state.get_name() == interface_name;
+        });
+    if (it == state_interfaces_.cend()) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to find state interface %s",
+                   interface_name.c_str());
       return false;
     }
+    position_state_indices_[i] = static_cast<size_t>(std::distance(state_interfaces_.cbegin(), it));
   }
-
-  std::vector<double> target_positions;
-  if (!node_handle.getParam("/target_joint_positions", target_positions) || target_positions.size() != 7) {
-    ROS_ERROR("JointPositionController: Could not read target joint positions from parameter server or incorrect size");
-    return false;
-  }
-  for (size_t i = 0; i < 7; ++i) {
-    reset_pose_[i] = target_positions[i];
-  }
-
   return true;
-}
-
-void JointPositionController::starting(const ros::Time& /* time */) {
-  for (size_t i = 0; i < 7; ++i) {
-    initial_pose_[i] = position_joint_handles_[i].getPosition();
-  }
-  elapsed_time_ = ros::Duration(0.0);
-}
-
-void JointPositionController::update(const ros::Time& /*time*/,
-                                            const ros::Duration& period) {
-  elapsed_time_ += period;
-
-  for (size_t i = 0; i < 7; ++i) {
-    if (elapsed_time_.toSec() > 10){
-      position_joint_handles_[i].setCommand(reset_pose_[i]); // - delta_angle);
-    }
-    else {
-      position_joint_handles_[i].setCommand( ((elapsed_time_.toSec()) / 10.0) * reset_pose_[i] + ((10 - elapsed_time_.toSec()) / 10.0) * initial_pose_[i]);
-    }
-  }
 }
 
 }  // namespace serl_franka_controllers
 
 PLUGINLIB_EXPORT_CLASS(serl_franka_controllers::JointPositionController,
-                       controller_interface::ControllerBase)
+                       controller_interface::ControllerInterface)

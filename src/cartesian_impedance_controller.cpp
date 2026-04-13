@@ -1,290 +1,453 @@
-/*
-Reference: 
-  https://github.com/frankaemika/franka_ros/blob/develop/franka_example_controllers/src/cartesian_impedance_example_controller.cpp
-*/
-
-#include <serl_franka_controllers/cartesian_impedance_controller.h>
-
+#include <algorithm>
 #include <cmath>
+#include <exception>
+#include <future>
 #include <memory>
+#include <string>
+#include <vector>
 
-#include <controller_interface/controller_base.h>
+#include <Eigen/SVD>
 #include <franka/robot_state.h>
-#include <pluginlib/class_list_macros.h>
-#include <ros/ros.h>
+#include <franka_msgs/srv/set_full_collision_behavior.hpp>
 
-#include <serl_franka_controllers/pseudo_inversion.h>
-#include <ros/console.h>
+#include "pluginlib/class_list_macros.hpp"
+#include "serl_franka_controllers/cartesian_impedance_controller.h"
 
 namespace serl_franka_controllers {
 
-bool CartesianImpedanceController::init(hardware_interface::RobotHW* robot_hw,
-                                               ros::NodeHandle& node_handle) {
-  std::vector<double> cartesian_stiffness_vector;
-  std::vector<double> cartesian_damping_vector;
-  publisher_franka_jacobian_.init(node_handle, "franka_jacobian", 1);
+namespace {
 
-  sub_equilibrium_pose_ = node_handle.subscribe(
-      "equilibrium_pose", 20, &CartesianImpedanceController::equilibriumPoseCallback, this,
-      ros::TransportHints().reliable().tcpNoDelay());
+franka_msgs::srv::SetFullCollisionBehavior::Request::SharedPtr
+make_default_collision_behavior_request() {
+  auto request = std::make_shared<franka_msgs::srv::SetFullCollisionBehavior::Request>();
+  request->lower_torque_thresholds_nominal = {25.0, 25.0, 22.0, 20.0, 19.0, 17.0, 14.0};
+  request->upper_torque_thresholds_nominal = {35.0, 35.0, 32.0, 30.0, 29.0, 27.0, 24.0};
+  request->lower_torque_thresholds_acceleration = {25.0, 25.0, 22.0, 20.0, 19.0, 17.0, 14.0};
+  request->upper_torque_thresholds_acceleration = {35.0, 35.0, 32.0, 30.0, 29.0, 27.0, 24.0};
+  request->lower_force_thresholds_nominal = {30.0, 30.0, 30.0, 25.0, 25.0, 25.0};
+  request->upper_force_thresholds_nominal = {40.0, 40.0, 40.0, 35.0, 35.0, 35.0};
+  request->lower_force_thresholds_acceleration = {30.0, 30.0, 30.0, 25.0, 25.0, 25.0};
+  request->upper_force_thresholds_acceleration = {40.0, 40.0, 40.0, 35.0, 35.0, 35.0};
+  return request;
+}
 
-  std::string arm_id;
-  if (!node_handle.getParam("arm_id", arm_id)) {
-    ROS_ERROR_STREAM("CartesianImpedanceController: Could not read parameter arm_id");
-    return false;
-  }
-  std::vector<std::string> joint_names;
-  if (!node_handle.getParam("joint_names", joint_names) || joint_names.size() != 7) {
-    ROS_ERROR(
-        "CartesianImpedanceController: Invalid or no joint_names parameters provided, "
-        "aborting controller init!");
-    return false;
-  }
+}  // namespace
 
-  auto* model_interface = robot_hw->get<franka_hw::FrankaModelInterface>();
-  if (model_interface == nullptr) {
-    ROS_ERROR_STREAM(
-        "CartesianImpedanceController: Error getting model interface from hardware");
-    return false;
+controller_interface::InterfaceConfiguration
+CartesianImpedanceController::command_interface_configuration() const {
+  controller_interface::InterfaceConfiguration config;
+  config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  for (int i = 1; i <= k_num_joints_; ++i) {
+    config.names.push_back(arm_prefix_ + robot_type_ + "_joint" + std::to_string(i) + "/effort");
   }
-  try {
-    model_handle_ = std::make_unique<franka_hw::FrankaModelHandle>(
-        model_interface->getHandle(arm_id + "_model"));
-  } catch (hardware_interface::HardwareInterfaceException& ex) {
-    ROS_ERROR_STREAM(
-        "CartesianImpedanceController: Exception getting model handle from interface: "
-        << ex.what());
-    return false;
-  }
+  return config;
+}
 
-  auto* state_interface = robot_hw->get<franka_hw::FrankaStateInterface>();
-  if (state_interface == nullptr) {
-    ROS_ERROR_STREAM(
-        "CartesianImpedanceController: Error getting state interface from hardware");
-    return false;
+controller_interface::InterfaceConfiguration
+CartesianImpedanceController::state_interface_configuration() const {
+  controller_interface::InterfaceConfiguration config;
+  config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  config.names = franka_cartesian_pose_->get_state_interface_names();
+  for (int i = 1; i <= k_num_joints_; ++i) {
+    config.names.push_back(arm_prefix_ + robot_type_ + "_joint" + std::to_string(i) + "/position");
   }
-  try {
-    state_handle_ = std::make_unique<franka_hw::FrankaStateHandle>(
-        state_interface->getHandle(arm_id + "_robot"));
-  } catch (hardware_interface::HardwareInterfaceException& ex) {
-    ROS_ERROR_STREAM(
-        "CartesianImpedanceController: Exception getting state handle from interface: "
-        << ex.what());
-    return false;
+  for (int i = 1; i <= k_num_joints_; ++i) {
+    config.names.push_back(arm_prefix_ + robot_type_ + "_joint" + std::to_string(i) + "/velocity");
   }
+  for (const auto& name : franka_robot_model_->get_state_interface_names()) {
+    config.names.push_back(name);
+  }
+  return config;
+}
 
-  auto* effort_joint_interface = robot_hw->get<hardware_interface::EffortJointInterface>();
-  if (effort_joint_interface == nullptr) {
-    ROS_ERROR_STREAM(
-        "CartesianImpedanceController: Error getting effort joint interface from hardware");
-    return false;
-  }
-  for (size_t i = 0; i < 7; ++i) {
-    try {
-      joint_handles_.push_back(effort_joint_interface->getHandle(joint_names[i]));
-    } catch (const hardware_interface::HardwareInterfaceException& ex) {
-      ROS_ERROR_STREAM(
-          "CartesianImpedanceController: Exception getting joint handles: " << ex.what());
-      return false;
+controller_interface::return_type CartesianImpedanceController::update(
+    const rclcpp::Time& /*time*/, const rclcpp::Duration& /*period*/) {
+  if (initialization_flag_) {
+    std::tie(orientation_d_, position_d_) =
+        franka_cartesian_pose_->getCurrentOrientationAndTranslation();
+    {
+      std::lock_guard<std::mutex> lock(target_pose_mutex_);
+      orientation_d_target_ = orientation_d_;
+      position_d_target_ = position_d_;
     }
+    initialization_flag_ = false;
   }
 
-  dynamic_reconfigure_compliance_param_node_ =
-      ros::NodeHandle(node_handle.getNamespace() + "dynamic_reconfigure_compliance_param_node");
+  update_joint_states();
 
-  dynamic_server_compliance_param_ = std::make_unique<
-      dynamic_reconfigure::Server<serl_franka_controllers::compliance_paramConfig>>(
+  const std::array<double, 42> jacobian_array =
+      franka_robot_model_->getZeroJacobian(franka::Frame::kEndEffector);
+  const std::array<double, 7> coriolis_array = franka_robot_model_->getCoriolisForceVector();
 
-      dynamic_reconfigure_compliance_param_node_);
-  dynamic_server_compliance_param_->setCallback(
-      boost::bind(&CartesianImpedanceController::complianceParamCallback, this, _1, _2));
+  Matrix6x7d jacobian = Eigen::Map<const Matrix6x7d>(jacobian_array.data());
+  Vector7d coriolis = Eigen::Map<const Vector7d>(coriolis_array.data());
 
-  position_d_.setZero();
-  orientation_d_.coeffs() << 0.0, 0.0, 0.0, 1.0;
-  position_d_target_.setZero();
-  orientation_d_target_.coeffs() << 0.0, 0.0, 0.0, 1.0;
+  Eigen::Quaterniond orientation;
+  Eigen::Vector3d position;
+  std::tie(orientation, position) = franka_cartesian_pose_->getCurrentOrientationAndTranslation();
+  const Eigen::Matrix3d rotation = orientation.toRotationMatrix();
 
-  cartesian_stiffness_.setZero();
-  cartesian_damping_.setZero();
+  Vector6d error(Vector6d::Zero());
+  error.head<3>() = position - position_d_;
 
-  return true;
-}
-
-void CartesianImpedanceController::starting(const ros::Time& /*time*/) {
-  // compute initial velocity with jacobian and set x_attractor and q_d_nullspace
-  // to initial configuration
-  franka::RobotState initial_state = state_handle_->getRobotState();
-  // get jacobian
-  std::array<double, 42> jacobian_array =
-      model_handle_->getZeroJacobian(franka::Frame::kEndEffector);
-  // convert to eigen
-  Eigen::Map<Eigen::Matrix<double, 7, 1>> q_initial(initial_state.q.data());
-  Eigen::Affine3d initial_transform(Eigen::Matrix4d::Map(initial_state.O_T_EE.data()));
-
-  // set equilibrium point to current state
-  position_d_ = initial_transform.translation();
-  orientation_d_ = Eigen::Quaterniond(initial_transform.linear());
-  position_d_target_ = initial_transform.translation();
-  orientation_d_target_ = Eigen::Quaterniond(initial_transform.linear());
-
-  // set nullspace equilibrium configuration to initial q
-  q_d_nullspace_ = q_initial;
-}
-
-void CartesianImpedanceController::update(const ros::Time& time,
-                                                 const ros::Duration& /*period*/) {
-  // get state variables
-  franka::RobotState robot_state = state_handle_->getRobotState();
-  std::array<double, 7> coriolis_array = model_handle_->getCoriolis();
-  jacobian_array =
-      model_handle_->getZeroJacobian(franka::Frame::kEndEffector);
-  publishZeroJacobian(time);
-  Eigen::Map<Eigen::Matrix<double, 7, 1>> coriolis(coriolis_array.data());
-  Eigen::Map<Eigen::Matrix<double, 6, 7>> jacobian(jacobian_array.data());
-  Eigen::Map<Eigen::Matrix<double, 7, 1>> q(robot_state.q.data());
-  Eigen::Map<Eigen::Matrix<double, 7, 1>> dq(robot_state.dq.data());
-  Eigen::Map<Eigen::Matrix<double, 7, 1>> tau_J_d(  // NOLINT (readability-identifier-naming)
-      robot_state.tau_J_d.data());
-  Eigen::Affine3d transform(Eigen::Matrix4d::Map(robot_state.O_T_EE.data()));
-  Eigen::Vector3d position(transform.translation());
-  Eigen::Quaterniond orientation(transform.linear());
-
-  // compute error to desired pose
-  // Clip translational error
-  error_.head(3) << position - position_d_;
-  for (int i = 0; i < 3; i++) {
-    error_(i) = std::min(std::max(error_(i), translational_clip_min_(i)), translational_clip_max_(i));
-  }
-
-  // orientation error
   if (orientation_d_.coeffs().dot(orientation.coeffs()) < 0.0) {
     orientation.coeffs() << -orientation.coeffs();
   }
-  // "difference" quaternion
-  Eigen::Quaterniond error_quaternion(orientation.inverse() * orientation_d_);
-  error_.tail(3) << error_quaternion.x(), error_quaternion.y(), error_quaternion.z();
-  // Transform to base frame
-  // Clip rotation error
-  error_.tail(3) << -transform.linear() * error_.tail(3);
-    for (int i = 0; i < 3; i++) {
-    error_(i+3) = std::min(std::max(error_(i+3), rotational_clip_min_(i)), rotational_clip_max_(i));
+  const Eigen::Quaterniond error_quaternion(orientation.inverse() * orientation_d_);
+  error.tail<3>() << error_quaternion.x(), error_quaternion.y(), error_quaternion.z();
+  error.tail<3>() = -rotation * error.tail<3>();
+
+  const Vector7d tau_task =
+      jacobian.transpose() *
+      (-cartesian_stiffness_ * error - cartesian_damping_ * (jacobian * dq_));
+
+  const Matrix6x7d jacobian_transpose_pinv = pseudo_inverse(jacobian.transpose());
+  const Vector7d tau_nullspace =
+      (Matrix7d::Identity() - jacobian.transpose() * jacobian_transpose_pinv) *
+      (nullspace_stiffness_ * (q_d_nullspace_ - q_) -
+       (2.0 * std::sqrt(nullspace_stiffness_)) * dq_);
+
+  const Vector7d tau_d = saturate_torque_rate(tau_task + tau_nullspace + coriolis);
+  for (int i = 0; i < k_num_joints_; ++i) {
+    command_interfaces_[i].set_value(tau_d(i));
   }
+  tau_d_last_ = tau_d;
 
-  error_i.head(3) << (error_i.head(3) + error_.head(3)).cwiseMax(-0.1).cwiseMin(0.1);
-  error_i.tail(3) << (error_i.tail(3) + error_.tail(3)).cwiseMax(-0.3).cwiseMin(0.3);
-
-  // compute control
-  // allocate variables
-  Eigen::VectorXd tau_task(7), tau_nullspace(7), tau_d(7);
-
-  // pseudoinverse for nullspace handling
-  // kinematic pseuoinverse
-  Eigen::MatrixXd jacobian_transpose_pinv;
-  pseudoInverse(jacobian.transpose(), jacobian_transpose_pinv);
-
-  tau_task << jacobian.transpose() *
-                  (-cartesian_stiffness_ * error_ - cartesian_damping_ * (jacobian * dq) - Ki_ * error_i);
-
-  Eigen::Matrix<double, 7, 1> dqe;
-  Eigen::Matrix<double, 7, 1> qe;
-
-  qe << q_d_nullspace_ - q;
-  qe.head(1) << qe.head(1) * joint1_nullspace_stiffness_;
-  dqe << dq;
-  dqe.head(1) << dqe.head(1) * 2.0 * sqrt(joint1_nullspace_stiffness_);
-  tau_nullspace << (Eigen::MatrixXd::Identity(7, 7) -
-                    jacobian.transpose() * jacobian_transpose_pinv) *
-                       (nullspace_stiffness_ * qe -
-                        (2.0 * sqrt(nullspace_stiffness_)) * dqe);
-  // Desired torque
-  tau_d << tau_task + tau_nullspace + coriolis;
-  // Saturate torque rate to avoid discontinuities
-  tau_d << saturateTorqueRate(tau_d, tau_J_d);
-
-  for (size_t i = 0; i < 7; ++i) {
-    joint_handles_[i].setCommand(tau_d(i));
-  }
-
-  // update parameters changed online either through dynamic reconfigure or through the interactive
-  // target by filtering
   cartesian_stiffness_ =
       filter_params_ * cartesian_stiffness_target_ + (1.0 - filter_params_) * cartesian_stiffness_;
   cartesian_damping_ =
       filter_params_ * cartesian_damping_target_ + (1.0 - filter_params_) * cartesian_damping_;
   nullspace_stiffness_ =
       filter_params_ * nullspace_stiffness_target_ + (1.0 - filter_params_) * nullspace_stiffness_;
-  joint1_nullspace_stiffness_ =
-      filter_params_ * joint1_nullspace_stiffness_target_ + (1.0 - filter_params_) * joint1_nullspace_stiffness_;
+
+  std::lock_guard<std::mutex> lock(target_pose_mutex_);
   position_d_ = filter_params_ * position_d_target_ + (1.0 - filter_params_) * position_d_;
   orientation_d_ = orientation_d_.slerp(filter_params_, orientation_d_target_);
-  Ki_ = filter_params_ * Ki_target_ + (1.0 - filter_params_) * Ki_;
+
+  return controller_interface::return_type::OK;
 }
 
-void CartesianImpedanceController::publishZeroJacobian(const ros::Time& time) {
-  if (publisher_franka_jacobian_.trylock()) {
-      for (size_t i = 0; i < jacobian_array.size(); i++) {
-        publisher_franka_jacobian_.msg_.zero_jacobian[i] = jacobian_array[i];
-      }
-      publisher_franka_jacobian_.unlockAndPublish();
+CallbackReturn CartesianImpedanceController::on_init() {
+  try {
+    auto_declare<std::string>("robot_type", "fr3");
+    auto_declare<std::string>("arm_prefix", "");
+    auto_declare<std::string>("equilibrium_pose_topic", "~/equilibrium_pose");
+    auto_declare<double>("translational_stiffness", translational_stiffness_);
+    auto_declare<double>("rotational_stiffness", rotational_stiffness_);
+    auto_declare<double>("nullspace_stiffness", nullspace_stiffness_parameter_);
+    auto_declare<double>("filter_params", filter_params_);
+    auto_declare<double>("delta_tau_max", delta_tau_max_);
+    auto_declare<double>("max_delta_translation", max_delta_translation_);
+    auto_declare<double>("max_delta_rotation", max_delta_rotation_);
+
+    auto_declare<double>("translational_damping", translational_damping_parameter_);
+    auto_declare<double>("rotational_damping", rotational_damping_parameter_);
+    auto_declare<double>("translational_Ki", translational_ki_parameter_);
+    auto_declare<double>("rotational_Ki", rotational_ki_parameter_);
+    auto_declare<double>("joint1_nullspace_stiffness", joint1_nullspace_stiffness_parameter_);
+    auto_declare<bool>("publish_jacobian", publish_jacobian_);
+    auto_declare<std::string>("jacobian_topic", jacobian_topic_);
+    auto_declare<double>("translational_clip_neg_x", 0.01);
+    auto_declare<double>("translational_clip_neg_y", 0.01);
+    auto_declare<double>("translational_clip_neg_z", 0.01);
+    auto_declare<double>("translational_clip_x", 0.01);
+    auto_declare<double>("translational_clip_y", 0.01);
+    auto_declare<double>("translational_clip_z", 0.01);
+    auto_declare<double>("rotational_clip_neg_x", 0.05);
+    auto_declare<double>("rotational_clip_neg_y", 0.05);
+    auto_declare<double>("rotational_clip_neg_z", 0.05);
+    auto_declare<double>("rotational_clip_x", 0.05);
+    auto_declare<double>("rotational_clip_y", 0.05);
+    auto_declare<double>("rotational_clip_z", 0.05);
+  } catch (const std::exception& e) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Failed to initialize parameters: %s", e.what());
+    return CallbackReturn::ERROR;
+  }
+  return CallbackReturn::SUCCESS;
+}
+
+bool CartesianImpedanceController::assign_parameters() {
+  robot_type_ = get_node()->get_parameter("robot_type").as_string();
+  arm_prefix_ = get_node()->get_parameter("arm_prefix").as_string();
+  arm_prefix_ = arm_prefix_.empty() ? "" : arm_prefix_ + "_";
+  equilibrium_pose_topic_ = get_node()->get_parameter("equilibrium_pose_topic").as_string();
+  translational_stiffness_ = get_node()->get_parameter("translational_stiffness").as_double();
+  rotational_stiffness_ = get_node()->get_parameter("rotational_stiffness").as_double();
+  nullspace_stiffness_parameter_ = get_node()->get_parameter("nullspace_stiffness").as_double();
+  filter_params_ = get_node()->get_parameter("filter_params").as_double();
+  delta_tau_max_ = get_node()->get_parameter("delta_tau_max").as_double();
+  max_delta_translation_ = get_node()->get_parameter("max_delta_translation").as_double();
+  max_delta_rotation_ = get_node()->get_parameter("max_delta_rotation").as_double();
+
+  translational_damping_parameter_ = get_node()->get_parameter("translational_damping").as_double();
+  rotational_damping_parameter_ = get_node()->get_parameter("rotational_damping").as_double();
+  translational_ki_parameter_ = get_node()->get_parameter("translational_Ki").as_double();
+  rotational_ki_parameter_ = get_node()->get_parameter("rotational_Ki").as_double();
+  joint1_nullspace_stiffness_parameter_ =
+      get_node()->get_parameter("joint1_nullspace_stiffness").as_double();
+  publish_jacobian_ = get_node()->get_parameter("publish_jacobian").as_bool();
+  jacobian_topic_ = get_node()->get_parameter("jacobian_topic").as_string();
+
+  if (translational_stiffness_ <= 0.0 || rotational_stiffness_ <= 0.0 ||
+      nullspace_stiffness_parameter_ <= 0.0 || filter_params_ <= 0.0 || filter_params_ > 1.0 ||
+      delta_tau_max_ <= 0.0 || max_delta_translation_ <= 0.0 || max_delta_rotation_ <= 0.0) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Invalid impedance controller parameters.");
+    return false;
+  }
+
+  update_stiffness_targets(translational_stiffness_, rotational_stiffness_,
+                           nullspace_stiffness_parameter_);
+  cartesian_stiffness_ = cartesian_stiffness_target_;
+  cartesian_damping_ = cartesian_damping_target_;
+  nullspace_stiffness_ = nullspace_stiffness_target_;
+  return true;
+}
+
+CallbackReturn CartesianImpedanceController::on_configure(
+    const rclcpp_lifecycle::State& /*previous_state*/) {
+  if (!assign_parameters()) {
+    return CallbackReturn::FAILURE;
+  }
+
+  franka_cartesian_pose_ =
+      std::make_unique<franka_semantic_components::FrankaCartesianPoseInterface>(
+          franka_semantic_components::FrankaCartesianPoseInterface(arm_prefix_, false));
+  franka_robot_model_ = std::make_unique<franka_semantic_components::FrankaRobotModel>(
+      franka_semantic_components::FrankaRobotModel(
+          arm_prefix_ + robot_type_ + "/" + k_robot_model_interface_name_,
+          arm_prefix_ + robot_type_ + "/" + k_robot_state_interface_name_));
+
+  auto collision_client = get_node()->create_client<franka_msgs::srv::SetFullCollisionBehavior>(
+      "service_server/set_full_collision_behavior");
+  if (!collision_client->wait_for_service(std::chrono::seconds(5))) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Collision behavior service is not available.");
+    return CallbackReturn::ERROR;
+  }
+
+  auto future_result =
+      collision_client->async_send_request(make_default_collision_behavior_request());
+  if (future_result.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Timed out setting collision behavior.");
+    return CallbackReturn::ERROR;
+  }
+  if (!future_result.get()->success) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Failed to set default collision behavior.");
+    return CallbackReturn::ERROR;
+  }
+
+  equilibrium_pose_subscriber_ = get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
+      equilibrium_pose_topic_, rclcpp::SystemDefaultsQoS(),
+      std::bind(&CartesianImpedanceController::equilibrium_pose_callback, this,
+                std::placeholders::_1));
+  parameters_callback_handle_ = get_node()->add_on_set_parameters_callback(
+      std::bind(&CartesianImpedanceController::parameters_callback, this, std::placeholders::_1));
+
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn CartesianImpedanceController::on_activate(
+    const rclcpp_lifecycle::State& /*previous_state*/) {
+  franka_cartesian_pose_->assign_loaned_state_interfaces(state_interfaces_);
+  franka_robot_model_->assign_loaned_state_interfaces(state_interfaces_);
+
+  if (!resolve_joint_state_indices()) {
+    return CallbackReturn::ERROR;
+  }
+
+  update_joint_states();
+  q_d_nullspace_ = q_;
+  tau_d_last_.setZero();
+  initialization_flag_ = true;
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn CartesianImpedanceController::on_deactivate(
+    const rclcpp_lifecycle::State& /*previous_state*/) {
+  franka_cartesian_pose_->release_interfaces();
+  franka_robot_model_->release_interfaces();
+  return CallbackReturn::SUCCESS;
+}
+
+bool CartesianImpedanceController::resolve_joint_state_indices() {
+  for (int i = 0; i < k_num_joints_; ++i) {
+    const std::string position_name =
+        arm_prefix_ + robot_type_ + "_joint" + std::to_string(i + 1) + "/position";
+    const std::string velocity_name =
+        arm_prefix_ + robot_type_ + "_joint" + std::to_string(i + 1) + "/velocity";
+
+    const auto position_it =
+        std::find_if(state_interfaces_.cbegin(), state_interfaces_.cend(), [&](const auto& state) {
+          return state.get_name() == position_name;
+        });
+    const auto velocity_it =
+        std::find_if(state_interfaces_.cbegin(), state_interfaces_.cend(), [&](const auto& state) {
+          return state.get_name() == velocity_name;
+        });
+
+    if (position_it == state_interfaces_.cend() || velocity_it == state_interfaces_.cend()) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Failed to resolve joint state interfaces.");
+      return false;
     }
+
+    position_state_indices_[i] =
+        static_cast<size_t>(std::distance(state_interfaces_.cbegin(), position_it));
+    velocity_state_indices_[i] =
+        static_cast<size_t>(std::distance(state_interfaces_.cbegin(), velocity_it));
+  }
+  return true;
 }
 
+void CartesianImpedanceController::update_joint_states() {
+  for (int i = 0; i < k_num_joints_; ++i) {
+    q_(i) = state_interfaces_[position_state_indices_[i]].get_value();
+    dq_(i) = state_interfaces_[velocity_state_indices_[i]].get_value();
+  }
+}
 
-Eigen::Matrix<double, 7, 1> CartesianImpedanceController::saturateTorqueRate(
-    const Eigen::Matrix<double, 7, 1>& tau_d_calculated,
-    const Eigen::Matrix<double, 7, 1>& tau_J_d) {  // NOLINT (readability-identifier-naming)
-  Eigen::Matrix<double, 7, 1> tau_d_saturated{};
-  for (size_t i = 0; i < 7; i++) {
-    double difference = tau_d_calculated[i] - tau_J_d[i];
-    tau_d_saturated[i] =
-        tau_J_d[i] + std::max(std::min(difference, delta_tau_max_), -delta_tau_max_);
+void CartesianImpedanceController::update_stiffness_targets(double translational_stiffness,
+                                                            double rotational_stiffness,
+                                                            double nullspace_stiffness) {
+  cartesian_stiffness_target_.setZero();
+  cartesian_stiffness_target_.topLeftCorner<3, 3>() =
+      translational_stiffness * Eigen::Matrix3d::Identity();
+  cartesian_stiffness_target_.bottomRightCorner<3, 3>() =
+      rotational_stiffness * Eigen::Matrix3d::Identity();
+
+  cartesian_damping_target_.setZero();
+  cartesian_damping_target_.topLeftCorner<3, 3>() =
+      2.0 * std::sqrt(translational_stiffness) * Eigen::Matrix3d::Identity();
+  cartesian_damping_target_.bottomRightCorner<3, 3>() =
+      2.0 * std::sqrt(rotational_stiffness) * Eigen::Matrix3d::Identity();
+
+  nullspace_stiffness_target_ = nullspace_stiffness;
+}
+
+void CartesianImpedanceController::equilibrium_pose_callback(
+    const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+  std::lock_guard<std::mutex> lock(target_pose_mutex_);
+  Eigen::Vector3d requested_position;
+  requested_position << msg->pose.position.x, msg->pose.position.y, msg->pose.position.z;
+  Eigen::Vector3d position_delta = requested_position - position_d_target_;
+  const double position_delta_norm = position_delta.norm();
+  if (position_delta_norm > max_delta_translation_) {
+    position_delta *= max_delta_translation_ / position_delta_norm;
+  }
+  position_d_target_ += position_delta;
+
+  Eigen::Quaterniond orientation_target(msg->pose.orientation.w, msg->pose.orientation.x,
+                                        msg->pose.orientation.y, msg->pose.orientation.z);
+  if (orientation_target.norm() < 1e-6) {
+    RCLCPP_WARN(get_node()->get_logger(), "Ignoring invalid equilibrium pose quaternion.");
+    return;
+  }
+  orientation_target.normalize();
+
+  if (orientation_d_target_.coeffs().dot(orientation_target.coeffs()) < 0.0) {
+    orientation_target.coeffs() << -orientation_target.coeffs();
+  }
+
+  const Eigen::Quaterniond delta_quaternion = orientation_d_target_.inverse() * orientation_target;
+  const Eigen::AngleAxisd delta_angle_axis(delta_quaternion);
+  if (std::abs(delta_angle_axis.angle()) > max_delta_rotation_) {
+    const double interpolation = max_delta_rotation_ / std::abs(delta_angle_axis.angle());
+    orientation_d_target_ = orientation_d_target_.slerp(interpolation, orientation_target);
+  } else {
+    orientation_d_target_ = orientation_target;
+  }
+}
+
+CartesianImpedanceController::Matrix6x7d CartesianImpedanceController::pseudo_inverse(
+    const Matrix7x6d& matrix) const {
+  constexpr double kTolerance = 1e-6;
+  const Eigen::JacobiSVD<Eigen::MatrixXd> svd(matrix, Eigen::ComputeThinU | Eigen::ComputeThinV);
+  Eigen::MatrixXd singular_values_inverse = Eigen::MatrixXd::Zero(6, 6);
+  for (int i = 0; i < svd.singularValues().size(); ++i) {
+    if (svd.singularValues()(i) > kTolerance) {
+      singular_values_inverse(i, i) = 1.0 / svd.singularValues()(i);
+    }
+  }
+  return (svd.matrixV() * singular_values_inverse * svd.matrixU().transpose())
+      .template cast<double>();
+}
+
+CartesianImpedanceController::Vector7d CartesianImpedanceController::saturate_torque_rate(
+    const Vector7d& tau_d_calculated) const {
+  Vector7d tau_d_saturated = Vector7d::Zero();
+  for (int i = 0; i < k_num_joints_; ++i) {
+    const double difference = tau_d_calculated(i) - tau_d_last_(i);
+    tau_d_saturated(i) =
+        tau_d_last_(i) + std::clamp(difference, -delta_tau_max_, delta_tau_max_);
   }
   return tau_d_saturated;
 }
 
-void CartesianImpedanceController::complianceParamCallback(
-    serl_franka_controllers::compliance_paramConfig& config,
-    uint32_t /*level*/) {
-  cartesian_stiffness_target_.setIdentity();
-  cartesian_stiffness_target_.topLeftCorner(3, 3)
-      << config.translational_stiffness * Eigen::Matrix3d::Identity();
-  cartesian_stiffness_target_.bottomRightCorner(3, 3)
-      << config.rotational_stiffness * Eigen::Matrix3d::Identity();
-  cartesian_damping_target_.setIdentity();
-  // Damping ratio = 1
-  cartesian_damping_target_.topLeftCorner(3, 3)
-      << config.translational_damping * Eigen::Matrix3d::Identity();
-  cartesian_damping_target_.bottomRightCorner(3, 3)
-      << config.rotational_damping * Eigen::Matrix3d::Identity();
- 
-  nullspace_stiffness_target_ = config.nullspace_stiffness;
-  joint1_nullspace_stiffness_target_ = config.joint1_nullspace_stiffness;
+rcl_interfaces::msg::SetParametersResult CartesianImpedanceController::parameters_callback(
+    const std::vector<rclcpp::Parameter>& parameters) {
+  double translational_stiffness = translational_stiffness_;
+  double rotational_stiffness = rotational_stiffness_;
+  double nullspace_stiffness = nullspace_stiffness_parameter_;
+  double filter_params = filter_params_;
+  double delta_tau_max = delta_tau_max_;
+  double max_delta_translation = max_delta_translation_;
+  double max_delta_rotation = max_delta_rotation_;
 
-  translational_clip_min_ << -config.translational_clip_neg_x, -config.translational_clip_neg_y, -config.translational_clip_neg_z;
-  translational_clip_max_ << config.translational_clip_x, config.translational_clip_y, config.translational_clip_z;
-  rotational_clip_min_ << -config.rotational_clip_neg_x, -config.rotational_clip_neg_y, -config.rotational_clip_neg_z;
-  rotational_clip_max_ << config.rotational_clip_x, config.rotational_clip_y, config.rotational_clip_z;
-
-  Ki_target_.setIdentity();
-  Ki_target_.topLeftCorner(3, 3)
-      << config.translational_Ki * Eigen::Matrix3d::Identity();
-  Ki_target_.bottomRightCorner(3, 3)
-      << config.rotational_Ki * Eigen::Matrix3d::Identity();
-}
-
-void CartesianImpedanceController::equilibriumPoseCallback(
-    const geometry_msgs::PoseStampedConstPtr& msg) {
-  position_d_target_ << msg->pose.position.x, msg->pose.position.y, msg->pose.position.z;
-  error_i.setZero();
-  Eigen::Quaterniond last_orientation_d_target(orientation_d_target_);
-  orientation_d_target_.coeffs() << msg->pose.orientation.x, msg->pose.orientation.y,
-      msg->pose.orientation.z, msg->pose.orientation.w;
-  if (last_orientation_d_target.coeffs().dot(orientation_d_target_.coeffs()) < 0.0) {
-    orientation_d_target_.coeffs() << -orientation_d_target_.coeffs();
+  for (const auto& parameter : parameters) {
+    const auto& name = parameter.get_name();
+    if (name == "translational_stiffness") {
+      translational_stiffness = parameter.as_double();
+    } else if (name == "rotational_stiffness") {
+      rotational_stiffness = parameter.as_double();
+    } else if (name == "nullspace_stiffness") {
+      nullspace_stiffness = parameter.as_double();
+    } else if (name == "filter_params") {
+      filter_params = parameter.as_double();
+    } else if (name == "delta_tau_max") {
+      delta_tau_max = parameter.as_double();
+    } else if (name == "max_delta_translation") {
+      max_delta_translation = parameter.as_double();
+    } else if (name == "max_delta_rotation") {
+      max_delta_rotation = parameter.as_double();
+    } else if (name == "translational_damping") {
+      translational_damping_parameter_ = parameter.as_double();
+    } else if (name == "rotational_damping") {
+      rotational_damping_parameter_ = parameter.as_double();
+    } else if (name == "translational_Ki") {
+      translational_ki_parameter_ = parameter.as_double();
+    } else if (name == "rotational_Ki") {
+      rotational_ki_parameter_ = parameter.as_double();
+    } else if (name == "joint1_nullspace_stiffness") {
+      joint1_nullspace_stiffness_parameter_ = parameter.as_double();
+    } else if (name == "publish_jacobian") {
+      publish_jacobian_ = parameter.as_bool();
+    } else if (name == "jacobian_topic") {
+      jacobian_topic_ = parameter.as_string();
+    }
   }
+
+  rcl_interfaces::msg::SetParametersResult result;
+  if (translational_stiffness <= 0.0 || rotational_stiffness <= 0.0 || nullspace_stiffness <= 0.0 ||
+      filter_params <= 0.0 || filter_params > 1.0 || delta_tau_max <= 0.0 ||
+      max_delta_translation <= 0.0 || max_delta_rotation <= 0.0) {
+    result.successful = false;
+    result.reason = "Invalid impedance parameter update.";
+    return result;
+  }
+
+  translational_stiffness_ = translational_stiffness;
+  rotational_stiffness_ = rotational_stiffness;
+  nullspace_stiffness_parameter_ = nullspace_stiffness;
+  filter_params_ = filter_params;
+  delta_tau_max_ = delta_tau_max;
+  max_delta_translation_ = max_delta_translation;
+  max_delta_rotation_ = max_delta_rotation;
+  update_stiffness_targets(translational_stiffness_, rotational_stiffness_,
+                           nullspace_stiffness_parameter_);
+
+  result.successful = true;
+  return result;
 }
 
 }  // namespace serl_franka_controllers
 
 PLUGINLIB_EXPORT_CLASS(serl_franka_controllers::CartesianImpedanceController,
-                       controller_interface::ControllerBase)
+                       controller_interface::ControllerInterface)

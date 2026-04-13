@@ -1,75 +1,101 @@
-# SERL Franka Controllers
+# SERL Franka Controllers ROS 2
 
-> Robot controller used in SERL (A Software Suite for Sample-Efficient Robotic Reinforcement Learning)
+`serl_franka_controllers_ros2` provides a ROS 2 Cartesian impedance controller and a joint reset controller adapted to the `franka_ros2` interfaces in this workspace.
 
-Serl Website and Paper: https://serl-robot.github.io/
+The package is intended for the current Humble-based Franka stack in `/home/ubuntu/franka_ros2_ws`. It no longer uses ROS 1, `dynamic_reconfigure`, or custom Jacobian messages.
 
-`serl_franka_controllers` is a ROS package designed to control Franka Emika Robot through `libfranka` and `franka_ros`. This package provides a compliant yet accurate Cartesian Impedance Controller for safe online reinforcement learning algorithms, as well as a Joint Position Controller for resetting arm. 
+## Controllers
 
-Compliance and accuracy is achieved at the same time by limiting the reference point of the Impedance controller to be within a certain distance from the current pose in the realtime loop. This way, a high gain can be used for accuracy without excess force when in contact.
+### Cartesian impedance controller
 
-![Image](controller_plot.jpg)
+This controller exposes:
 
+- `~/equilibrium_pose` as `geometry_msgs/msg/PoseStamped`
+- optional `~/franka_jacobian` as `std_msgs/msg/Float64MultiArray`
+- runtime parameter updates through the standard ROS 2 `set_parameters` service
 
-## Installation
+The control law follows the original SERL Cartesian impedance structure:
 
-### Prerequisites
-- ROS Noetic
-- Installation of `libfranka>=0.8.0` and `franka_ros>=0.8.0` according to the [Franka FCI Documentation](https://frankaemika.github.io/docs/installation_linux.html)
-  ```bash
-  sudo apt install ros-noetic-libfranka ros-noetic-franka-ros
-  ```
+- Cartesian PD with optional integral term
+- nullspace joint regulation
+- torque-rate saturation
+- translational and rotational reference clipping for safer online tracking
 
-### Installing via apt-get
-```bash
-sudo apt-get install ros-serl_franka_controllers
-```
+### Joint position controller
 
-### Installing from Source
-```bash
-cd ~/catkin_ws/src
-git clone git@github.com:rail-berkeley/serl_franka_controllers.git
-cd ~/catkin_ws
-catkin_make --pkg serl_franka_controllers
-source ~/catkin_ws/devel/setup.bash
-```
+This controller interpolates from the current joint state to a configured target over `motion_duration` seconds. It is used by the PLD/SERL runtime for joint reset.
 
-### Realtime Constraint
-The `franka_ros` requires a realtime kernel by default. This is not possible if you want to install CUDA on the same machine. A workaround is to ignore the realtime constraint in `catkin_ws/src/franka_ros/franka_control/config/franka_control_node.yaml`
-```yaml
-realtime_config: ignore
-```
-
-
-## Usage
-
-### Cartesian Impedance Controller
-
-To launch the Cartesian Impedance Controller, use:
-```bash
-roslaunch serl_franka_controllers impedance.launch robot_ip:=<RobotIP> load_gripper:=<true/false>
-```
-Replace <RobotIP> with the IP address of your Franka robot. The load_gripper argument is a boolean value (true or false) depending on whether you have a gripper attached.
-
-Compliance parameters for the controller can be adjusted in an interactive GUI by running `rosrun rqt_reconfigure rqt_reconfigure`. This can also be achieved in Python code as demonstrated in the example section.
-
-### Joint Position Controller
-
-For resetting or moving the robot to a specific joint position, launch the joint position controller:
+## Build
 
 ```bash
-rosparam set /target_joint_positions '[q1, q2, q3, q4, q5, q6, q7]'
-roslaunch serl_franka_controllers joint.launch robot_ip:=<RobotIP> load_gripper:=<true/false>
+cd /home/ubuntu/franka_ros2_ws
+source /opt/ros/humble/setup.bash
+colcon build --packages-select serl_franka_controllers_ros2 --symlink-install --allow-overriding serl_franka_controllers_ros2
+source /home/ubuntu/franka_ros2_ws/install/setup.bash
 ```
-Here, you also need to replace <RobotIP> with the actual IP address and specify the load_gripper option. Then replace `[q1, q2, q3, q4, q5, q6, q7]` with the desired joint positions.
 
+## Launch
 
-## rospy Example
+### Cartesian impedance
 
-We include a `requirements.txt` and python script to show one way of interacting with the controller. This script shows how to adjust the reference limiting values and how to send robot commands through ROS Topics and `dynamic_reconfigure`. To use this, run
 ```bash
-conda create -n serl_controller python=3.8
-conda activate serl_controller
-pip install -r requirements.txt
-python test/test.py --robot_ip=ROBOT_IP
+ros2 launch serl_franka_controllers_ros2 impedance.launch.py \
+  robot_ip:=172.16.0.2 \
+  robot_type:=fr3 \
+  load_gripper:=false
 ```
+
+Optional launch arguments:
+
+- `namespace`
+- `controllers_yaml`
+- `controller_name`
+
+### Joint reset
+
+```bash
+ros2 launch serl_franka_controllers_ros2 joint.launch.py \
+  robot_ip:=172.16.0.2 \
+  robot_type:=fr3 \
+  load_gripper:=false
+```
+
+To override the reset target, edit `config/serl_franka_controllers.yaml` or pass an alternate `controllers_yaml`.
+
+## Send commands
+
+Publish a target pose:
+
+```bash
+ros2 topic pub --qos-reliability best_effort -r 10 \
+  /cartesian_impedance_controller/equilibrium_pose \
+  geometry_msgs/msg/PoseStamped \
+  "{header: {frame_id: 'base'}, pose: {position: {x: 0.45, y: 0.0, z: 0.35}, orientation: {x: 1.0, y: 0.0, z: 0.0, w: 0.0}}}"
+```
+
+Update compliance parameters at runtime:
+
+```bash
+ros2 param set /cartesian_impedance_controller translational_stiffness 1200.0
+ros2 param set /cartesian_impedance_controller translational_clip_x 0.01
+```
+
+Inspect the Jacobian stream:
+
+```bash
+ros2 param set /cartesian_impedance_controller publish_jacobian true
+ros2 topic echo /cartesian_impedance_controller/franka_jacobian
+```
+
+## Python example
+
+An updated ROS 2 example script is available at `test/test.py`:
+
+```bash
+cd /home/ubuntu/franka_ros2_ws
+source /opt/ros/humble/setup.bash
+source /home/ubuntu/franka_ros2_ws/install/setup.bash
+python src/serl_franka_controllers_ros2/test/test.py --robot_ip=172.16.0.2
+```
+
+The script launches the impedance controller, publishes a few example poses, and updates controller parameters through the ROS 2 parameter service.
