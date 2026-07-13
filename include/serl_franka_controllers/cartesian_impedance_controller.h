@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <string>
 
@@ -12,6 +13,8 @@
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/node_interfaces/lifecycle_node_interface.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 
 #include "franka_semantic_components/franka_cartesian_pose_interface.hpp"
 #include "franka_semantic_components/franka_robot_model.hpp"
@@ -44,8 +47,10 @@ class CartesianImpedanceController : public controller_interface::ControllerInte
   bool assign_parameters();
   bool resolve_joint_state_indices();
   void update_joint_states();
-  void update_stiffness_targets(double translational_stiffness, double rotational_stiffness,
+  void update_stiffness_targets(double translational_stiffness,
+                                double rotational_stiffness,
                                 double nullspace_stiffness);
+  void publish_jacobian(const std::array<double, 42>& jacobian);
   void equilibrium_pose_callback(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
   Matrix6x7d pseudo_inverse(const Matrix7x6d& matrix) const;
   Vector7d saturate_torque_rate(const Vector7d& tau_d_calculated) const;
@@ -56,6 +61,9 @@ class CartesianImpedanceController : public controller_interface::ControllerInte
   std::unique_ptr<franka_semantic_components::FrankaRobotModel> franka_robot_model_;
 
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr equilibrium_pose_subscriber_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr jacobian_publisher_;
+  std::shared_ptr<realtime_tools::RealtimePublisher<std_msgs::msg::Float64MultiArray>>
+      realtime_jacobian_publisher_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameters_callback_handle_;
 
   std::string robot_type_;
@@ -78,8 +86,18 @@ class CartesianImpedanceController : public controller_interface::ControllerInte
   Matrix6d cartesian_stiffness_target_{Matrix6d::Zero()};
   Matrix6d cartesian_damping_{Matrix6d::Zero()};
   Matrix6d cartesian_damping_target_{Matrix6d::Zero()};
+  Matrix6d ki_{Matrix6d::Zero()};
+  Matrix6d ki_target_{Matrix6d::Zero()};
+  Vector6d error_integral_{Vector6d::Zero()};
+  std::atomic_bool reset_error_integral_{false};
+  Eigen::Vector3d translational_clip_min_{Eigen::Vector3d::Constant(-0.01)};
+  Eigen::Vector3d translational_clip_max_{Eigen::Vector3d::Constant(0.01)};
+  Eigen::Vector3d rotational_clip_min_{Eigen::Vector3d::Constant(-0.05)};
+  Eigen::Vector3d rotational_clip_max_{Eigen::Vector3d::Constant(0.05)};
   double nullspace_stiffness_{10.0};
   double nullspace_stiffness_target_{10.0};
+  double joint1_nullspace_stiffness_{10.0};
+  double joint1_nullspace_stiffness_target_{10.0};
 
   Eigen::Vector3d position_d_{Eigen::Vector3d::Zero()};
   Eigen::Quaterniond orientation_d_{Eigen::Quaterniond::Identity()};
@@ -98,12 +116,12 @@ class CartesianImpedanceController : public controller_interface::ControllerInte
   bool initialization_flag_{true};
 
   // Declared for compatibility with PLD_JD / legacy SERL parameter updates.
-  double translational_damping_parameter_{0.0};
-  double rotational_damping_parameter_{0.0};
+  double translational_damping_parameter_{22.0};
+  double rotational_damping_parameter_{5.7};
   double translational_ki_parameter_{0.0};
   double rotational_ki_parameter_{0.0};
-  double joint1_nullspace_stiffness_parameter_{0.0};
-  bool publish_jacobian_{false};
+  double joint1_nullspace_stiffness_parameter_{10.0};
+  std::atomic_bool publish_jacobian_{false};
   std::string jacobian_topic_{"~/franka_jacobian"};
 };
 

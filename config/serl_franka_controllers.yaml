@@ -29,26 +29,26 @@
 /**:
   cartesian_impedance_controller:
     ros__parameters:
-      translational_stiffness: 120.0
-      translational_damping: 22.0
-      rotational_stiffness: 8.0
-      rotational_damping: 5.7
+      translational_stiffness: 2000.0
+      translational_damping: 89.0
+      rotational_stiffness: 250.0
+      rotational_damping: 9.0
       translational_Ki: 0.0
       rotational_Ki: 0.0
       nullspace_stiffness: 10.0
       joint1_nullspace_stiffness: 10.0
-      translational_clip_neg_x: 0.01
-      translational_clip_neg_y: 0.01
-      translational_clip_neg_z: 0.01
-      translational_clip_x: 0.01
-      translational_clip_y: 0.01
-      translational_clip_z: 0.01
-      rotational_clip_neg_x: 0.05
-      rotational_clip_neg_y: 0.05
-      rotational_clip_neg_z: 0.05
-      rotational_clip_x: 0.05
-      rotational_clip_y: 0.05
-      rotational_clip_z: 0.05
+      translational_clip_neg_x: 0.1
+      translational_clip_neg_y: 0.1
+      translational_clip_neg_z: 0.1
+      translational_clip_x: 0.1
+      translational_clip_y: 0.1
+      translational_clip_z: 0.1
+      rotational_clip_neg_x: 0.5
+      rotational_clip_neg_y: 0.5
+      rotational_clip_neg_z: 0.5
+      rotational_clip_x: 0.5
+      rotational_clip_y: 0.5
+      rotational_clip_z: 0.5
       filter_params: 0.002
       delta_tau_max: 0.5
       max_delta_translation: 0.01

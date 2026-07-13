@@ -30,7 +30,11 @@ This controller interpolates from the current joint state to a configured target
 ```bash
 cd /home/ubuntu/franka_ros2_ws
 source /opt/ros/humble/setup.bash
-colcon build --packages-select serl_franka_controllers_ros2 --symlink-install --allow-overriding serl_franka_controllers_ros2
+
+colcon build \
+  --packages-select serl_franka_controllers_ros2 \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release \
+
 source /home/ubuntu/franka_ros2_ws/install/setup.bash
 ```
 
