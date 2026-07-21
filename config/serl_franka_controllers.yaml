@@ -2,7 +2,7 @@
   controller_manager:
     ros__parameters:
       update_rate: 1000
-      thread_priority: 98
+      thread_priority: 99
 
       joint_state_broadcaster:
         type: joint_state_broadcaster/JointStateBroadcaster
@@ -51,8 +51,6 @@
       rotational_clip_z: 0.5
       filter_params: 0.002
       delta_tau_max: 0.5
-      max_delta_translation: 0.01
-      max_delta_rotation: 0.25
       publish_jacobian: false
       equilibrium_pose_topic: "~/equilibrium_pose"
       jacobian_topic: "~/franka_jacobian"

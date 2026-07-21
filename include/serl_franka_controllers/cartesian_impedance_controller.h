@@ -4,7 +4,6 @@
 
 #include <array>
 #include <atomic>
-#include <mutex>
 #include <string>
 
 #include <Eigen/Dense>
@@ -104,15 +103,11 @@ class CartesianImpedanceController : public controller_interface::ControllerInte
   Eigen::Vector3d position_d_target_{Eigen::Vector3d::Zero()};
   Eigen::Quaterniond orientation_d_target_{Eigen::Quaterniond::Identity()};
 
-  std::mutex target_pose_mutex_;
-
   double translational_stiffness_{120.0};
   double rotational_stiffness_{8.0};
   double nullspace_stiffness_parameter_{10.0};
   double filter_params_{0.002};
   double delta_tau_max_{0.5};
-  double max_delta_translation_{0.01};
-  double max_delta_rotation_{0.25};
   bool initialization_flag_{true};
 
   // Declared for compatibility with PLD_JD / legacy SERL parameter updates.

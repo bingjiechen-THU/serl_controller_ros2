@@ -7,7 +7,6 @@
 #include <vector>
 
 #include <franka/robot_state.h>
-#include <Eigen/SVD>
 #include <franka_msgs/srv/set_full_collision_behavior.hpp>
 
 #include "pluginlib/class_list_macros.hpp"
@@ -66,11 +65,8 @@ controller_interface::return_type CartesianImpedanceController::update(
   if (initialization_flag_) {
     std::tie(orientation_d_, position_d_) =
         franka_cartesian_pose_->getCurrentOrientationAndTranslation();
-    {
-      std::lock_guard<std::mutex> lock(target_pose_mutex_);
-      orientation_d_target_ = orientation_d_;
-      position_d_target_ = position_d_;
-    }
+    orientation_d_target_ = orientation_d_;
+    position_d_target_ = position_d_;
     initialization_flag_ = false;
   }
 
@@ -143,7 +139,6 @@ controller_interface::return_type CartesianImpedanceController::update(
                                 (1.0 - filter_params_) * joint1_nullspace_stiffness_;
   ki_ = filter_params_ * ki_target_ + (1.0 - filter_params_) * ki_;
 
-  std::lock_guard<std::mutex> lock(target_pose_mutex_);
   position_d_ = filter_params_ * position_d_target_ + (1.0 - filter_params_) * position_d_;
   orientation_d_ = orientation_d_.slerp(filter_params_, orientation_d_target_);
 
@@ -160,8 +155,6 @@ CallbackReturn CartesianImpedanceController::on_init() {
     auto_declare<double>("nullspace_stiffness", nullspace_stiffness_parameter_);
     auto_declare<double>("filter_params", filter_params_);
     auto_declare<double>("delta_tau_max", delta_tau_max_);
-    auto_declare<double>("max_delta_translation", max_delta_translation_);
-    auto_declare<double>("max_delta_rotation", max_delta_rotation_);
 
     auto_declare<double>("translational_damping", translational_damping_parameter_);
     auto_declare<double>("rotational_damping", rotational_damping_parameter_);
@@ -199,8 +192,6 @@ bool CartesianImpedanceController::assign_parameters() {
   nullspace_stiffness_parameter_ = get_node()->get_parameter("nullspace_stiffness").as_double();
   filter_params_ = get_node()->get_parameter("filter_params").as_double();
   delta_tau_max_ = get_node()->get_parameter("delta_tau_max").as_double();
-  max_delta_translation_ = get_node()->get_parameter("max_delta_translation").as_double();
-  max_delta_rotation_ = get_node()->get_parameter("max_delta_rotation").as_double();
 
   translational_damping_parameter_ = get_node()->get_parameter("translational_damping").as_double();
   rotational_damping_parameter_ = get_node()->get_parameter("rotational_damping").as_double();
@@ -226,8 +217,8 @@ bool CartesianImpedanceController::assign_parameters() {
 
   if (translational_stiffness_ <= 0.0 || rotational_stiffness_ <= 0.0 ||
       nullspace_stiffness_parameter_ <= 0.0 || filter_params_ <= 0.0 || filter_params_ > 1.0 ||
-      delta_tau_max_ <= 0.0 || max_delta_translation_ <= 0.0 || max_delta_rotation_ <= 0.0 ||
-      translational_damping_parameter_ < 0.0 || rotational_damping_parameter_ < 0.0 ||
+      delta_tau_max_ <= 0.0 || translational_damping_parameter_ < 0.0 ||
+      rotational_damping_parameter_ < 0.0 ||
       translational_ki_parameter_ < 0.0 || rotational_ki_parameter_ < 0.0 ||
       joint1_nullspace_stiffness_parameter_ <= 0.0 ||
       (translational_clip_min_.array() >= 0.0).any() ||
@@ -389,16 +380,8 @@ void CartesianImpedanceController::update_stiffness_targets(double translational
 
 void CartesianImpedanceController::equilibrium_pose_callback(
     const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
-  std::lock_guard<std::mutex> lock(target_pose_mutex_);
   reset_error_integral_.store(true);
-  Eigen::Vector3d requested_position;
-  requested_position << msg->pose.position.x, msg->pose.position.y, msg->pose.position.z;
-  Eigen::Vector3d position_delta = requested_position - position_d_target_;
-  const double position_delta_norm = position_delta.norm();
-  if (position_delta_norm > max_delta_translation_) {
-    position_delta *= max_delta_translation_ / position_delta_norm;
-  }
-  position_d_target_ += position_delta;
+  position_d_target_ << msg->pose.position.x, msg->pose.position.y, msg->pose.position.z;
 
   Eigen::Quaterniond orientation_target(msg->pose.orientation.w, msg->pose.orientation.x,
                                         msg->pose.orientation.y, msg->pose.orientation.z);
@@ -411,29 +394,15 @@ void CartesianImpedanceController::equilibrium_pose_callback(
   if (orientation_d_target_.coeffs().dot(orientation_target.coeffs()) < 0.0) {
     orientation_target.coeffs() << -orientation_target.coeffs();
   }
-
-  const Eigen::Quaterniond delta_quaternion = orientation_d_target_.inverse() * orientation_target;
-  const Eigen::AngleAxisd delta_angle_axis(delta_quaternion);
-  if (std::abs(delta_angle_axis.angle()) > max_delta_rotation_) {
-    const double interpolation = max_delta_rotation_ / std::abs(delta_angle_axis.angle());
-    orientation_d_target_ = orientation_d_target_.slerp(interpolation, orientation_target);
-  } else {
-    orientation_d_target_ = orientation_target;
-  }
+  orientation_d_target_ = orientation_target;
 }
 
 CartesianImpedanceController::Matrix6x7d CartesianImpedanceController::pseudo_inverse(
     const Matrix7x6d& matrix) const {
-  constexpr double kTolerance = 1e-6;
-  const Eigen::JacobiSVD<Eigen::MatrixXd> svd(matrix, Eigen::ComputeThinU | Eigen::ComputeThinV);
-  Eigen::MatrixXd singular_values_inverse = Eigen::MatrixXd::Zero(6, 6);
-  for (int i = 0; i < svd.singularValues().size(); ++i) {
-    if (svd.singularValues()(i) > kTolerance) {
-      singular_values_inverse(i, i) = 1.0 / svd.singularValues()(i);
-    }
-  }
-  return (svd.matrixV() * singular_values_inverse * svd.matrixU().transpose())
-      .template cast<double>();
+  constexpr double kDamping = 0.2;
+  const Matrix6d lhs = matrix.transpose() * matrix +
+                       (kDamping * kDamping) * Matrix6d::Identity();
+  return lhs.ldlt().solve(matrix.transpose());
 }
 
 CartesianImpedanceController::Vector7d CartesianImpedanceController::saturate_torque_rate(
@@ -458,8 +427,6 @@ rcl_interfaces::msg::SetParametersResult CartesianImpedanceController::parameter
   double rotational_ki = rotational_ki_parameter_;
   double filter_params = filter_params_;
   double delta_tau_max = delta_tau_max_;
-  double max_delta_translation = max_delta_translation_;
-  double max_delta_rotation = max_delta_rotation_;
   Eigen::Vector3d translational_clip_min = translational_clip_min_;
   Eigen::Vector3d translational_clip_max = translational_clip_max_;
   Eigen::Vector3d rotational_clip_min = rotational_clip_min_;
@@ -478,10 +445,6 @@ rcl_interfaces::msg::SetParametersResult CartesianImpedanceController::parameter
       filter_params = parameter.as_double();
     } else if (name == "delta_tau_max") {
       delta_tau_max = parameter.as_double();
-    } else if (name == "max_delta_translation") {
-      max_delta_translation = parameter.as_double();
-    } else if (name == "max_delta_rotation") {
-      max_delta_rotation = parameter.as_double();
     } else if (name == "translational_damping") {
       translational_damping = parameter.as_double();
     } else if (name == "rotational_damping") {
@@ -540,7 +503,6 @@ rcl_interfaces::msg::SetParametersResult CartesianImpedanceController::parameter
       joint1_nullspace_stiffness <= 0.0 || translational_damping < 0.0 ||
       rotational_damping < 0.0 || translational_ki < 0.0 || rotational_ki < 0.0 ||
       filter_params <= 0.0 || filter_params > 1.0 || delta_tau_max <= 0.0 ||
-      max_delta_translation <= 0.0 || max_delta_rotation <= 0.0 ||
       (translational_clip_min.array() >= 0.0).any() ||
       (translational_clip_max.array() <= 0.0).any() || (rotational_clip_min.array() >= 0.0).any() ||
       (rotational_clip_max.array() <= 0.0).any()) {
@@ -559,8 +521,6 @@ rcl_interfaces::msg::SetParametersResult CartesianImpedanceController::parameter
   rotational_ki_parameter_ = rotational_ki;
   filter_params_ = filter_params;
   delta_tau_max_ = delta_tau_max;
-  max_delta_translation_ = max_delta_translation;
-  max_delta_rotation_ = max_delta_rotation;
   translational_clip_min_ = translational_clip_min;
   translational_clip_max_ = translational_clip_max;
   rotational_clip_min_ = rotational_clip_min;
