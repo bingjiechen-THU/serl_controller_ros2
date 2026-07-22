@@ -103,35 +103,3 @@ python src/serl_franka_controllers_ros2/test/test.py --robot_ip=172.16.0.2
 ```
 
 The script launches the impedance controller, publishes a few example poses, and updates controller parameters through the ROS 2 parameter service.
-
-
-## Troubleshooting
-### 1. communication constraints violation
-```sh
-[ros2_control_node-2] [ERROR] [1784204650.214647700] [FrankaHardwareInterface]: libfranka: Move command aborted: motion aborted by reflex! ["communication_constraints_violation"]
-[ros2_control_node-2] [ERROR] [1784204650.214717766] [FrankaHardwareInterface]: libfranka: Move command aborted: motion aborted by reflex! ["communication_constraints_violation"]
-
-# off gro
-sudo ethtool -K eno1 gro off
-# check
-ethtool -k eno1 | grep generic-receive-offload
-```
-
-```sh
-# switch cpu to performance
-sudo apt update 
-sudo apt install -y linux-tools-common linux-tools-$(uname -r)
-sudo cpupower frequency-set -g performance
-# forever switch
-sudo apt install -y cpufrequtils
-echo 'GOVERNOR="performance"' | sudo tee /etc/default/cpufrequtils
-sudo systemctl disable ondemand
-sudo systemctl enable --now cpufrequtils
-```
-
-```sh
-vim /etc/security/limits.d/99-realtime.conf
-# modify @realtime
-@realtime soft memlock unlimited
-@realtime hard memlock unlimited
-```
